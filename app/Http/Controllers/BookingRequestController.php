@@ -14,9 +14,12 @@ abstract class BookingRequestController extends Controller
 {
     protected string $scope;
 
-    public function index()
+    public function index(Request $request)
     {
-        $requests = Appointment::with(['patient', 'service', 'doctor'])->where('status', 'pending')->latest()->paginate(12);
+        $editId = $request->integer('edit');
+        $requests = Appointment::with(['patient', 'service', 'doctor'])->where('status', 'pending')
+            ->when($editId > 0, fn ($query) => $query->orderByRaw('CASE WHEN id = ? THEN 0 ELSE 1 END', [$editId]))
+            ->latest()->paginate(12);
         $doctors = Doctor::active()->orderBy('name')->get();
         $doctorRequired = $doctors->isNotEmpty();
         return view($this->scope.'.approvals.index', compact('requests', 'doctors', 'doctorRequired'));

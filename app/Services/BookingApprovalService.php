@@ -184,10 +184,10 @@ class BookingApprovalService
         if ($selectedId === 'new') return $this->createPatient($appointment);
         if ($selectedId !== null && $selectedId !== '') {
             $selected = $matches->firstWhere('id', (int) $selectedId);
-            if (!$selected) $this->fail('patient_id', 'Select a patient from the matching records.');
+            if (!$selected) $this->fail('patient_id', 'Choose the correct patient from the list, or choose “Create a new patient record” if none match.');
             return $selected->id;
         }
-        if ($matches->isNotEmpty()) $this->fail('patient_id', 'Matching clinic records need review. Use Edit & Approve to confirm the correct patient or create a new record.');
+        if ($matches->isNotEmpty()) $this->fail('patient_id', 'We found patient records with the same phone number or email. Open “Review & Approve” and choose the right patient. If none match, choose “Create a new patient record.”');
         return $this->createPatient($appointment);
     }
 

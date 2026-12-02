@@ -1019,7 +1019,7 @@
                         </div>
 
                         {{-- Flash message --}}
-                        <div id="approvalFlash" class="px-3 pt-3 d-none"></div>
+                        <div id="approvalFlash" class="px-3 pt-3 d-none" aria-live="polite"></div>
 
                         <div class="kt-pop-body" id="approvalList">
                             @if($pendingItems->isEmpty())
@@ -1070,7 +1070,7 @@
                                             {{-- ✅ Edit button --}}
                                             <a class="btn btn-mini btn-edit"
                                                 href="{{ route('staff.approvals.index', ['edit' => $a->id]) }}">
-                                                <i class="fa-solid fa-pen-to-square me-1"></i> Edit
+                                                <i class="fa-solid fa-pen-to-square me-1"></i> Review &amp; Approve
                                             </a>
 
                                             <form class="approval-form" data-action="approve" method="POST"
@@ -1944,20 +1944,25 @@
         }
     }
 
-    function showFlash(type, text) {
+    function showFlash(type, text, reviewUrl = null) {
         if (!flashEl) return;
 
         flashEl.classList.remove('d-none');
+        const reviewLink = reviewUrl
+            ? `<a class="alert-link d-block mt-2" href="${escapeHtml(reviewUrl)}">Review &amp; Approve</a>`
+            : '';
         flashEl.innerHTML = `
             <div class="alert alert-${type} py-2 px-3 mb-0" style="font-size:13px;">
+                ${reviewUrl ? '<strong class="d-block mb-1">Choose the right patient first</strong>' : ''}
                 ${escapeHtml(text)}
+                ${reviewLink}
             </div>
         `;
 
         window.clearTimeout(showFlash._t);
-        showFlash._t = window.setTimeout(() => flashEl.classList.add('d-none'), 2500);
-
-        window.KTToast?.show(type, type === 'danger' ? 'Error' : 'Success', text, 2400);
+        if (type === 'success') {
+            showFlash._t = window.setTimeout(() => flashEl.classList.add('d-none'), 2500);
+        }
     }
 
     function ensureEmptyState() {
@@ -1999,7 +2004,12 @@
             const data = await res.json().catch(() => ({}));
 
             if (!res.ok || data.ok === false) {
-                showFlash('danger', data.message || 'Action failed. Please try again.');
+                const reviewId = Number(item?.dataset.approvalId);
+                if (action === 'approve' && data.errors?.patient_id && reviewId > 0) {
+                    showFlash('warning', 'We found patient records with the same phone number or email. Check the list and pick the right person, or create a new record if none match.', `${approvalsIndexUrl}?edit=${reviewId}`);
+                } else {
+                    showFlash('danger', data.message || 'We couldn’t finish. Please try again.');
+                }
                 restoreButton?.();
                 btns.forEach(b => b.disabled = false);
                 return;
@@ -2075,7 +2085,7 @@
 
                     <div class="kt-actions">
                         <a class="btn btn-mini btn-edit" href="${approvalsIndexUrl}?edit=${id}">
-                            <i class="fa-solid fa-pen-to-square me-1"></i> Edit
+                            <i class="fa-solid fa-pen-to-square me-1"></i> Review &amp; Approve
                         </a>
 
                         <form class="approval-form" data-action="approve" method="POST" action="${approveUrl}">
