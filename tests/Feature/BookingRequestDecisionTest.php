@@ -73,6 +73,26 @@ class BookingRequestDecisionTest extends TestCase
         $this->assertSame('declined', $declined->fresh()->status);
     }
 
+    public function test_booking_decision_emails_embed_the_clinic_logo(): void
+    {
+        config(['mail.default' => 'array', 'mail.from.address' => 'clinic@example.test']);
+        $channel = new \Illuminate\Notifications\Channels\MailChannel(
+            new \Illuminate\Mail\MailManager($this->app),
+            $this->app->make(\Illuminate\Mail\Markdown::class)
+        );
+        $booking = $this->booking(45, false);
+        $recipient = Notification::route('mail', 'patient@example.test');
+
+        foreach ([new \App\Notifications\AppointmentApproved($booking), new \App\Notifications\AppointmentDeclined($booking)] as $notification) {
+            $email = $channel->send($recipient, $notification)->getSymfonySentMessage()->getOriginalMessage();
+            $this->assertCount(1, $email->getAttachments());
+            $logo = $email->getAttachments()[0];
+            $this->assertSame('image/jpeg', $logo->getMediaType().'/'.$logo->getMediaSubtype());
+            $this->assertStringContainsString('src="cid:'.$logo->getContentId().'"', $email->getHtmlBody());
+            $this->assertStringContainsString(config('clinic.name'), $email->getTextBody());
+        }
+    }
+
     public function test_explicit_walk_in_service_with_legacy_duration_is_untimed(): void
     {
         $staff = User::factory()->create(['role' => 'staff', 'is_active' => true]);

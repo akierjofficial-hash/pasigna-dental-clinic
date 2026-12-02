@@ -1,7 +1,8 @@
+@props(['mailMessage' => null])
 <x-mail::layout>
 {{-- Header --}}
 <x-slot:header>
-<x-mail::header :url="config('app.url')">
+<x-mail::header :url="config('app.url')" :mail-message="$mailMessage">
 {{ config('clinic.name') }}
 </x-mail::header>
 </x-slot:header>
