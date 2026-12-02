@@ -11,6 +11,7 @@ use App\Notifications\AppointmentApproved;
 use App\Notifications\AppointmentDeclined;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Validation\ValidationException;
 use Illuminate\Support\Collection;
@@ -21,10 +22,10 @@ class BookingApprovalService
 
     public function __construct(private AdminAuditService $audit) {}
 
-    public function approve(Appointment $source, array $input, $actor = null): Appointment
+    /** @return array{appointment: Appointment, mail_attempted_successfully: bool} */
+    public function approve(Appointment $source, array $input, $actor = null): array
     {
-        $notify = false;
-        $appointment = DB::transaction(function () use ($source, $input, $actor, &$notify) {
+        $appointment = DB::transaction(function () use ($source, $input, $actor) {
             BookingSchedule::lock();
             $appointment = Appointment::with(['user', 'service', 'doctor'])->lockForUpdate()->findOrFail($source->id);
             $this->assertPending($appointment);
@@ -62,18 +63,19 @@ class BookingApprovalService
             if (!$walkIn) $appointment->duration_minutes = $duration;
             $appointment->status = $walkIn ? 'walked_in' : 'upcoming';
             $appointment->save();
-            $notify = true;
 
             if ($actor) $this->audit->record($actor, 'booking.approved', $appointment, 'Booking request approved.', $original,
                 $final + ['status' => $appointment->status], $note ?: null, $changed);
             return $appointment;
         });
 
-        if ($notify) $this->notify($appointment->fresh(['user', 'service', 'doctor']), new AppointmentApproved($appointment));
-        return $appointment->fresh(['user', 'service', 'doctor']);
+        return [
+            'appointment' => $appointment,
+            'mail_attempted_successfully' => $this->notify($appointment, new AppointmentApproved($appointment)),
+        ];
     }
 
-    public function decline(Appointment $source, string $reason, $actor = null): Appointment
+    public function decline(Appointment $source, string $reason, $actor = null): bool
     {
         $reason = trim($reason);
         if ($reason === '') $this->fail('staff_note', 'Enter a reason for declining this request.');
@@ -90,8 +92,7 @@ class BookingApprovalService
             return $appointment;
         });
 
-        $this->notify($appointment, new AppointmentDeclined($appointment));
-        return $appointment;
+        return $this->notify($appointment, new AppointmentDeclined($appointment));
     }
 
     public function void(Appointment $source, string $reason, $actor): Appointment
@@ -218,10 +219,26 @@ class BookingApprovalService
         ])->id;
     }
 
-    private function notify(Appointment $appointment, object $notification): void
+    private function notify(Appointment $appointment, object $notification): bool
     {
-        if ($appointment->user) $appointment->user->notify($notification);
-        elseif ($appointment->public_email) Notification::route('mail', $appointment->public_email)->notify($notification);
+        try {
+            if ($appointment->user?->email) {
+                $appointment->user->notify($notification);
+            } elseif ($appointment->public_email) {
+                Notification::route('mail', $appointment->public_email)->notify($notification);
+            } else {
+                return false;
+            }
+
+            return true;
+        } catch (\Throwable $error) {
+            Log::error('Booking decision email failed.', [
+                'appointment_id' => $appointment->id,
+                'notification' => $notification::class,
+                'exception_type' => $error::class,
+            ]);
+            return false;
+        }
     }
 
     private function date($value): ?string { return $value ? Carbon::parse($value)->toDateString() : null; }

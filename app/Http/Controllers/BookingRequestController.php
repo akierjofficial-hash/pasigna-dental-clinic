@@ -82,7 +82,10 @@ abstract class BookingRequestController extends Controller
                 'patient_id' => ['nullable', 'string', 'max:20'],
             ]);
             $approved = $approvals->approve($appointment, $data, $request->user());
-            return $approved->status === 'walked_in' ? 'Walk-in request approved; no time was reserved.' : 'Booking approved.';
+            $message = $approved['appointment']->status === 'walked_in'
+                ? 'Walk-in request approved; no time was reserved.'
+                : 'Booking approved.';
+            return $approved['mail_attempted_successfully'] ? $message : $message.' The patient email was not sent.';
         });
     }
 
@@ -90,8 +93,8 @@ abstract class BookingRequestController extends Controller
     {
         return $this->decision($request, function () use ($request, $appointment, $approvals) {
             $data = $request->validate(['staff_note' => ['required', 'string', 'max:500']]);
-            $approvals->decline($appointment, $data['staff_note'], $request->user());
-            return 'Booking declined and patient notified.';
+            $notified = $approvals->decline($appointment, $data['staff_note'], $request->user());
+            return $notified ? 'Booking declined.' : 'Booking declined. The patient email was not sent.';
         });
     }
 

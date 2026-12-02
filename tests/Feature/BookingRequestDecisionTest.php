@@ -52,6 +52,27 @@ class BookingRequestDecisionTest extends TestCase
         $this->assertSame(90, (int) $appointment->fresh()->duration_minutes);
     }
 
+    public function test_mail_failure_does_not_turn_saved_booking_decisions_into_server_errors(): void
+    {
+        $staff = User::factory()->create(['role' => 'staff', 'is_active' => true]);
+        $this->actingAs($staff);
+        Notification::shouldReceive('send')->with(
+            \Mockery::type(\Illuminate\Notifications\AnonymousNotifiable::class),
+            \Mockery::type(\Illuminate\Notifications\Notification::class)
+        )->twice()
+            ->andThrow(new \Symfony\Component\Mime\Exception\RfcComplianceException('Invalid sender'));
+
+        $approved = $this->booking(null, true);
+        $this->postJson(route('staff.approvals.approve', $approved))->assertOk()
+            ->assertJsonPath('message', 'Walk-in request approved; no time was reserved. The patient email was not sent.');
+        $this->assertSame('walked_in', $approved->fresh()->status);
+
+        $declined = $this->booking(null, true);
+        $this->postJson(route('staff.approvals.decline', $declined), ['staff_note' => 'Please choose a different date.'])
+            ->assertOk()->assertJsonPath('message', 'Booking declined. The patient email was not sent.');
+        $this->assertSame('declined', $declined->fresh()->status);
+    }
+
     public function test_explicit_walk_in_service_with_legacy_duration_is_untimed(): void
     {
         $staff = User::factory()->create(['role' => 'staff', 'is_active' => true]);
