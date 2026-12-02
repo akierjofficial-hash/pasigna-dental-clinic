@@ -17,7 +17,6 @@ use Illuminate\Support\Collection;
 
 class BookingApprovalService
 {
-    private const BLOCKING = ['upcoming', 'approved', 'confirmed', 'scheduled'];
     private const CHAIRS = 2;
 
     public function __construct(private AdminAuditService $audit) {}
@@ -26,6 +25,7 @@ class BookingApprovalService
     {
         $notify = false;
         $appointment = DB::transaction(function () use ($source, $input, $actor, &$notify) {
+            BookingSchedule::lock();
             $appointment = Appointment::with(['user', 'service', 'doctor'])->lockForUpdate()->findOrFail($source->id);
             $this->assertPending($appointment);
 
@@ -50,7 +50,8 @@ class BookingApprovalService
             if ($changed && $note === '') $this->fail('staff_note', 'Add a reason when changing the dentist, date, or time.');
 
             if ($final['doctor_id']) $this->assertDentistEligible($appointment, $final['doctor_id']);
-            if (!$walkIn) $this->assertSlotAvailable($appointment, $final);
+            $duration = (int) ($input['duration_minutes'] ?? ($appointment->duration_minutes ?: BookingSchedule::SLOT_MINUTES));
+            if (!$walkIn) $this->assertSlotAvailable($appointment, $final, $duration);
 
             if (!$appointment->patient_id) $appointment->patient_id = $this->resolvePatient($appointment, $input['patient_id'] ?? null);
             $appointment->appointment_date = $final['appointment_date'];
@@ -58,7 +59,7 @@ class BookingApprovalService
             $appointment->doctor_id = $final['doctor_id'];
             $appointment->dentist_name = $final['doctor_id'] ? Doctor::whereKey($final['doctor_id'])->value('name') : null;
             $appointment->staff_note = $note ?: null;
-            if (!$walkIn && !$appointment->duration_minutes) $appointment->duration_minutes = 60;
+            if (!$walkIn) $appointment->duration_minutes = $duration;
             $appointment->status = $walkIn ? 'walked_in' : 'upcoming';
             $appointment->save();
             $notify = true;
@@ -78,6 +79,7 @@ class BookingApprovalService
         if ($reason === '') $this->fail('staff_note', 'Enter a reason for declining this request.');
 
         $appointment = DB::transaction(function () use ($source, $reason, $actor) {
+            BookingSchedule::lock();
             $appointment = Appointment::with(['user', 'service', 'doctor'])->lockForUpdate()->findOrFail($source->id);
             $this->assertPending($appointment);
             $appointment->staff_note = $reason;
@@ -97,6 +99,7 @@ class BookingApprovalService
         $reason = trim($reason);
         if ($reason === '') $this->fail('reason', 'Enter an internal reason for voiding this request.');
         return DB::transaction(function () use ($source, $reason, $actor) {
+            BookingSchedule::lock();
             $appointment = Appointment::lockForUpdate()->findOrFail($source->id);
             $this->assertPending($appointment);
             if (Visit::withTrashed()->where('source_appointment_id', $appointment->id)->exists()) {
@@ -128,7 +131,7 @@ class BookingApprovalService
         }
     }
 
-    private function assertSlotAvailable(Appointment $appointment, array $slot): void
+    private function assertSlotAvailable(Appointment $appointment, array $slot, int $duration): void
     {
         $date = $slot['appointment_date'];
         $time = $slot['appointment_time'];
@@ -142,12 +145,13 @@ class BookingApprovalService
         $start = Carbon::parse("$date $time", config('app.timezone'));
         $open = Carbon::parse("$date " . ($doctor?->work_start_time ?: '09:00'), config('app.timezone'));
         $close = Carbon::parse("$date " . ($doctor?->work_end_time ?: '17:00'), config('app.timezone'));
-        if ($start->lt($open) || $start->copy()->addHour()->gt($close)) $this->fail('appointment_time', 'That time is outside the dentist schedule.');
+        $candidateEnd = $start->copy()->addMinutes($duration);
+        if ($day === 7 || $start->lt($open) || $candidateEnd->gt($close)) $this->fail('appointment_time', 'That time is outside the dentist schedule.');
         if ($start->isToday() && $start->lt(now(config('app.timezone'))->addHour())) $this->fail('appointment_time', 'That time does not meet the one-hour booking lead time.');
 
-        $blocking = Appointment::whereDate('appointment_date', $date)->whereIn('status', self::BLOCKING)
-            ->whereKeyNot($appointment->id)->lockForUpdate()->get();
-        $candidateEnd = $start->copy()->addHour();
+        $blocking = Appointment::whereDate('appointment_date', $date)
+            ->where(fn ($query) => $query->whereNull('status')->orWhereIn('status', BookingSchedule::BLOCKING_STATUSES))
+            ->whereKeyNot($appointment->id)->get();
         $overlapping = $blocking->filter(function ($row) use ($date, $start, $candidateEnd) {
             if (!$row->appointment_time) return false;
             $bookedStart = Carbon::parse($date.' '.$row->appointment_time, config('app.timezone'));

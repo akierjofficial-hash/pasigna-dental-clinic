@@ -150,6 +150,8 @@
                     <option value="">— Select time —</option>
                 </select>
                 <div class="small text-muted mt-1" id="eaTimeHelp"></div>
+                    <label class="form-label mt-2" for="eaDuration">Duration override (minutes)</label>
+                    <input class="form-control" type="number" id="eaDuration" min="45" max="480" step="1" placeholder="Keep current duration">
             </div>
             <div class="mb-3" id="eaPatientMatchWrap" hidden>
                 <label class="form-label" for="eaPatientMatch">Clinic patient record</label>
@@ -284,7 +286,7 @@
             return;
         }
 
-        const url = `${slotsBase}/${encodeURIComponent(serviceId)}/slots?date=${encodeURIComponent(date)}${doctorId ? `&doctor_id=${encodeURIComponent(doctorId)}` : ''}`;
+        const url = `${slotsBase}/${encodeURIComponent(serviceId)}/slots?date=${encodeURIComponent(date)}${doctorId ? `&doctor_id=${encodeURIComponent(doctorId)}` : ''}&appointment_id=${encodeURIComponent(eaAppointmentId.value)}`;
 
         try{
             eaTime.disabled = true;
@@ -540,6 +542,7 @@
         const approveUrl = card.getAttribute('data-approve-url') || '';
 
         eaApproveUrl.value = approveUrl;
+        document.getElementById('eaDuration').value = '';
         eaServiceId.value = serviceId;
         eaAppointmentId.value = apptId;
         if (eaIsWalkInRequest) eaIsWalkInRequest.value = isWalkInRequest ? '1' : '0';
@@ -602,6 +605,8 @@
         fd.append('doctor_id', eaDoctor?.value || '');
         fd.append('appointment_date', eaDate?.value || '');
         fd.append('appointment_time', eaTime?.disabled ? '' : (eaTime?.value || ''));
+        const duration = document.getElementById('eaDuration').value;
+        if (!eaTime?.disabled && duration) fd.append('duration_minutes', duration);
         fd.append('staff_note', eaNote?.value || '');
         fd.append('patient_id', document.getElementById('eaPatientMatch')?.value || '');
 

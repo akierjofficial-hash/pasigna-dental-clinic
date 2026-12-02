@@ -219,7 +219,11 @@
                                         <option value="">{{ $doctorRequired ? 'Select doctor and date first' : 'Select date first' }}</option>
                                     </select>
                                     <div id="slotGrid" class="kt-booking-v2__slot-grid"></div>
-                                    <span id="timeHelp" class="kt-form-help"></span>
+                                    <span id="timeHelp" class="kt-form-help" aria-live="polite"></span>
+                                    <details id="slotAlternatives" hidden>
+                                        <summary>Times available with another dentist</summary>
+                                        <ul></ul>
+                                    </details>
                                     <div id="walkInFallback" class="kt-booking-v2__walkin kt-hidden">
                                         <p class="kt-booking-v2__walkin-text" id="walkInFallbackText">All schedule slots are filled. You can request walk-in for today.</p>
                                         <button type="button" class="kt-booking-v2__walkin-btn" id="walkInRequestBtn" aria-pressed="false">
@@ -348,6 +352,7 @@
 
 @if(!$isWalkIn)
 @push('scripts')
+<script src="{{ asset('js/booking-alternatives.js') }}"></script>
 <script>
 (function(){
     'use strict';
@@ -411,6 +416,7 @@
     }
 
     function setLoading(msg){
+        renderBookingAlternatives({}, false, fmt12h);
         timeEl.disabled = false;
         timeEl.innerHTML = '<option value="">' + msg + '</option>';
         if (helpEl) helpEl.textContent = '';
@@ -512,10 +518,11 @@
         }
     }
 
-    async function syncDoctorsByDate(date, preferredDoctorId){
+    var slotLoadVersion = 0;
+    async function syncDoctorsByDate(date, preferredDoctorId, version){
         if (!doctorRequired || !doctorEl) return;
         if (!date) {
-            resetDoctorOptions();
+            if (version === slotLoadVersion) resetDoctorOptions();
             return;
         }
         var res;
@@ -524,14 +531,15 @@
             url.searchParams.set('date', date);
             res = await fetch(url.toString(), { headers: { Accept: 'application/json' } });
         } catch (e) {
-            resetDoctorOptions();
+            if (version === slotLoadVersion) resetDoctorOptions();
             return;
         }
         if (!res.ok) {
-            resetDoctorOptions();
+            if (version === slotLoadVersion) resetDoctorOptions();
             return;
         }
-        populateDoctors(await res.json(), preferredDoctorId);
+        var payload = await res.json();
+        if (version === slotLoadVersion) populateDoctors(payload, preferredDoctorId);
     }
 
     function renderGrid(slots){
@@ -554,6 +562,7 @@
     }
 
     async function loadSlots(){
+        var version = ++slotLoadVersion;
         var date = dateEl.value;
         var sunday = date && new Date(date + 'T12:00:00').getDay() === 0;
         dateEl.setCustomValidity(sunday ? 'The clinic is closed on Sundays. Please choose Monday to Saturday.' : '');
@@ -564,7 +573,8 @@
             return;
         }
         var preferredDoctorId = doctorEl ? doctorEl.value : '';
-        await syncDoctorsByDate(date, preferredDoctorId);
+        await syncDoctorsByDate(date, preferredDoctorId, version);
+        if (version !== slotLoadVersion) return;
         var doctorId = doctorEl ? doctorEl.value : '';
         if (doctorRequired && doctorEl && !doctorId) {
             setLoading('Select an available dentist first...');
@@ -583,15 +593,17 @@
         try {
             res = await fetch(url.toString(), { headers: { Accept: 'application/json' } });
         } catch (e) {
-            setLoading('Unable to load slots');
+            if (version === slotLoadVersion) setLoading('Unable to load slots');
             return;
         }
         if (!res.ok) {
-            setLoading('Unable to load slots');
+            if (version === slotLoadVersion) setLoading('Unable to load slots');
             return;
         }
         var data = await res.json();
+        if (version !== slotLoadVersion) return;
         var slots = data.slots || [];
+        renderBookingAlternatives(data.alternatives, slots.length > 0, fmt12h);
 
         if (!slots.length){
             timeEl.disabled = true;

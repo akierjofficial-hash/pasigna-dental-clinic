@@ -44,10 +44,12 @@ class BookingRequestDecisionTest extends TestCase
         $this->actingAs($staff)->postJson(route('staff.approvals.approve', $appointment))->assertStatus(422)
             ->assertJsonPath('errors.appointment_time.0', 'Select a time before approving.');
         $this->actingAs($staff)->postJson(route('staff.approvals.approve', $appointment), [
-            'appointment_time' => '10:00', 'staff_note' => 'A time was needed for this scheduled request.',
+            'appointment_time' => '10:00', 'duration_minutes' => 90,
+            'staff_note' => 'A time was needed for this scheduled request.',
         ])->assertOk();
         $this->assertSame('upcoming', $appointment->fresh()->status);
         $this->assertNotNull($appointment->fresh()->appointment_time);
+        $this->assertSame(90, (int) $appointment->fresh()->duration_minutes);
     }
 
     public function test_explicit_walk_in_service_with_legacy_duration_is_untimed(): void

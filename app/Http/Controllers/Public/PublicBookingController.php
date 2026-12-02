@@ -9,23 +9,24 @@ use App\Models\DoctorUnavailability;
 use App\Models\Service;
 use App\Mail\NewBookingNotification;
 use App\Services\BookingKind;
+use App\Services\BookingSchedule;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Validation\ValidationException;
 
 class PublicBookingController extends Controller
 {
     // Ã¢Å“â€¦ Clinic rules (scheduled bookings)
     private const CLINIC_OPEN  = '09:00';
-    private const CLINIC_CLOSE = '17:00'; // last start slot is 16:00
-    private const SLOT_MINUTES = 60;      // 1 hour blocks
-    private const CHAIRS       = 2;       // 2 chairs = 2 patients per hour
+    private const CLINIC_CLOSE = '17:00';
+    private const SLOT_MINUTES = BookingSchedule::SLOT_MINUTES;
+    private const CHAIRS = 2;
     private const LEAD_MINUTES_TODAY = 60;
     private const PENDING_STATUS = 'pending';
-    private const SLOT_BLOCKING_STATUSES = ['upcoming', 'approved', 'confirmed', 'scheduled'];
 
     // Ã¢Å“â€¦ Walk-in rule:
     // - duration_minutes is null/empty => walk-in
@@ -203,16 +204,13 @@ class PublicBookingController extends Controller
                 ->withInput();
         }
 
-        if (!$isWalkIn) {
-            $available = in_array($time, $this->computeHourlySlots($date, $doctorId, $appointment->id), true);
-            if (!$available) {
-                return back()
-                    ->withErrors(['time' => 'That time slot is no longer available. Please choose another.'])
-                    ->withInput();
-            }
-        }
-
         DB::transaction(function () use ($appointment, $date, $time, $doctorId, $isWalkIn, $request) {
+            BookingSchedule::lock();
+            $appointment = Appointment::findOrFail($appointment->id);
+            abort_unless($this->isPendingBookingEditableByUser($appointment, $request->user()), 403);
+            if (!$isWalkIn && !in_array($time, $this->computeSlots($date, $doctorId, $appointment->id), true)) {
+                throw ValidationException::withMessages(['time' => 'That time slot is no longer available. Please choose another.']);
+            }
             if (Schema::hasColumn('appointments', 'appointment_date')) {
                 $appointment->appointment_date = $date;
             }
@@ -267,6 +265,7 @@ class PublicBookingController extends Controller
         $request->validate([
             'date' => ['nullable', 'date', 'after_or_equal:today'],
             'doctor_id' => ['nullable', 'integer', 'exists:doctors,id'],
+            'appointment_id' => ['nullable', 'integer'],
         ]);
 
         $doctorId = $request->filled('doctor_id')
@@ -347,12 +346,29 @@ class PublicBookingController extends Controller
 
         $schedule = $this->resolveDoctorSchedule($doctorId);
         $doctorUnavailableReason = $this->doctorUnavailableReason($doctorId, $date);
-        $slots = $this->computeHourlySlots($date, $doctorId);
+        $excludeId = $this->findLatestPendingBookingIdForUserAndService($request->user(), $service->id);
+        if ($request->filled('appointment_id')) {
+            $editing = Appointment::where('service_id', $service->id)->findOrFail($request->integer('appointment_id'));
+            $actor = $request->user();
+            abort_unless($this->isPendingBookingEditableByUser($editing, $actor)
+                || ($editing->status === self::PENDING_STATUS && in_array($actor?->role, ['staff', 'admin'], true)), 403);
+            $excludeId = $editing->id;
+        }
+        $slots = $this->computeSlots($date, $doctorId, $excludeId);
+        $alternatives = [];
+        foreach ($serviceDoctors as $other) {
+            if ((int) $other->id === $doctorId) continue;
+            foreach (array_diff($this->computeSlots($date, (int) $other->id, $excludeId), $slots) as $time) {
+                $alternatives[$time][] = $other->name;
+            }
+        }
+        ksort($alternatives);
 
         return response()->json([
             'date' => $date,
             'doctor_id' => $doctorId,
             'slots' => $slots,
+            'alternatives' => (object) $alternatives,
             'meta' => [
                 'step_minutes' => self::SLOT_MINUTES,
                 'duration_minutes' => self::SLOT_MINUTES,
@@ -527,22 +543,6 @@ class PublicBookingController extends Controller
                     ->withInput();
             }
 
-            $slots = $this->computeHourlySlots($date, $doctorId);
-            if (!empty($slots)) {
-                return back()
-                    ->withErrors(['request_walkin' => 'Available slots were found. Please choose a time instead of requesting walk-in.'])
-                    ->withInput();
-            }
-        }
-
-        // Only enforce slot availability for regular scheduled submissions.
-        if (!$isWalkInService && !$requestWalkIn) {
-            $available = in_array($time, $this->computeHourlySlots($date, $doctorId), true);
-            if (!$available) {
-                return back()
-                    ->withErrors(['time' => 'That time slot is no longer available. Please choose another.'])
-                    ->withInput();
-            }
         }
 
         $fullName = trim((string) $request->full_name);
@@ -567,7 +567,6 @@ class PublicBookingController extends Controller
             }
         }
 
-        $existingPendingId = $this->findLatestPendingBookingIdForUserAndService($user, $service->id);
 
         // Keep only one pending request per user/service by updating the latest pending row.
         $tx = DB::transaction(function () use (
@@ -586,9 +585,17 @@ class PublicBookingController extends Controller
             $address,
             $birthdate,
             $isWalkIn,
-            $requestWalkIn,
-            $existingPendingId
+            $requestWalkIn
         ) {
+            BookingSchedule::lock();
+            $existingPendingId = $this->findLatestPendingBookingIdForUserAndService($user, $service->id);
+            $slots = (!$isWalkIn || $requestWalkIn) ? $this->computeSlots($date, $doctorId, $existingPendingId) : [];
+            if (!$isWalkIn && !in_array($time, $slots, true)) {
+                throw ValidationException::withMessages(['time' => 'That time slot is no longer available. Please choose another.']);
+            }
+            if ($requestWalkIn && $slots) {
+                throw ValidationException::withMessages(['request_walkin' => 'Available slots were found. Please choose a time instead of requesting walk-in.']);
+            }
             if ($user) {
                 $dirty = false;
 
@@ -746,7 +753,7 @@ class PublicBookingController extends Controller
     }
 }
 
-    private function computeHourlySlots(string $date, ?int $doctorId, ?int $excludeAppointmentId = null): array
+    private function computeSlots(string $date, ?int $doctorId, ?int $excludeAppointmentId = null): array
     {
         $tz = config('app.timezone');
         $schedule = $this->resolveDoctorSchedule($doctorId);
@@ -764,7 +771,7 @@ class PublicBookingController extends Controller
 
         if ($openStart->isSameDay($now)) {
             $minCandidate = $now->copy()->addMinutes(self::LEAD_MINUTES_TODAY);
-            $minStart = $this->ceilToStep($minCandidate, self::SLOT_MINUTES);
+            $minStart = $minCandidate;
             if ($minStart->lt($openStart)) $minStart = $openStart->copy();
         }
 
@@ -787,7 +794,7 @@ class PublicBookingController extends Controller
         if (Schema::hasColumn('appointments', 'status')) {
             $bookedQuery->where(function ($q) {
                 $q->whereNull('status')
-                    ->orWhereIn('status', self::SLOT_BLOCKING_STATUSES);
+                    ->orWhereIn('status', BookingSchedule::BLOCKING_STATUSES);
             });
         }
 
@@ -795,7 +802,7 @@ class PublicBookingController extends Controller
             $start = $this->parseTimeOnDate($date, $row->appointment_time, $tz);
             if (!$start) return null;
 
-            $dur = self::SLOT_MINUTES;
+            $dur = 60;
             if (Schema::hasColumn('appointments', 'duration_minutes') && !empty($row->duration_minutes)) {
                 $dur = max(1, (int) $row->duration_minutes);
             }
@@ -811,14 +818,19 @@ class PublicBookingController extends Controller
 
         $slots = [];
         $cursor = $openStart->copy();
+        $afternoon = Carbon::parse("$date 13:00", $tz);
 
         while ($cursor->lt($openEnd)) {
+            $candidateEnd = $cursor->copy()->addMinutes(self::SLOT_MINUTES);
+            if ($cursor->lt($afternoon) && $candidateEnd->gt($afternoon) && $afternoon->lt($openEnd)) {
+                $cursor = $afternoon->copy();
+                continue;
+            }
             if ($cursor->lt($minStart)) {
                 $cursor->addMinutes(self::SLOT_MINUTES);
                 continue;
             }
 
-            $candidateEnd = $cursor->copy()->addMinutes(self::SLOT_MINUTES);
             if ($candidateEnd->gt($openEnd)) break;
 
             $overlapAll = 0;
@@ -1017,20 +1029,6 @@ class PublicBookingController extends Controller
         } catch (\Throwable $e) {
             return null;
         }
-    }
-
-    private function ceilToStep(Carbon $dt, int $stepMinutes): Carbon
-    {
-        $d = $dt->copy()->seconds(0);
-
-        $minute = (int) $d->minute;
-        $remainder = $minute % $stepMinutes;
-
-        if ($remainder !== 0) {
-            $d->addMinutes($stepMinutes - $remainder);
-        }
-
-        return $d;
     }
 
     private function defaultWorkingDays(): array

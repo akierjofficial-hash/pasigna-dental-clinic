@@ -77,6 +77,7 @@ abstract class BookingRequestController extends Controller
                 'doctor_id' => ['nullable', 'integer', 'exists:doctors,id'],
                 'appointment_date' => ['nullable', 'date', 'after_or_equal:today'],
                 'appointment_time' => ['nullable', 'date_format:H:i'],
+                'duration_minutes' => ['nullable', 'integer', 'min:45', 'max:480'],
                 'staff_note' => ['nullable', 'string', 'max:2000'],
                 'patient_id' => ['nullable', 'string', 'max:20'],
             ]);
