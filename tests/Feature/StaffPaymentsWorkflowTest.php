@@ -68,6 +68,77 @@ class StaffPaymentsWorkflowTest extends TestCase
         $this->getJson(route('staff.payments.payable-items', ['patient_id' => $this->patient->id]))->assertJsonCount(0, 'items');
     }
 
+    public function test_zero_charge_visit_explains_why_it_cannot_receive_payment(): void
+    {
+        $this->visit->procedures()->update(['price' => 0]);
+        $this->getJson(route('staff.payments.payable-items', ['patient_id' => $this->patient->id]))
+            ->assertOk()->assertJsonCount(0, 'items')
+            ->assertJsonPath('message', 'No payable balance. A visit has no positive charge; review its treatment prices before recording payment.');
+        $this->assertDatabaseCount('payments', 0);
+    }
+
+    public function test_paid_visit_explains_that_no_balance_remains(): void
+    {
+        Payment::create(['visit_id' => $this->visit->id, 'amount' => 1000, 'method' => 'Cash', 'payment_date' => now()]);
+        $this->getJson(route('staff.payments.payable-items', ['patient_id' => $this->patient->id]))
+            ->assertOk()->assertJsonCount(0, 'items')
+            ->assertJsonPath('message', 'No unpaid visits or active plans for this patient. Check that the visit was saved and has a remaining balance.');
+    }
+
+    public function test_actual_visit_charge_can_exceed_service_default_and_be_collected(): void
+    {
+        $doctor = \App\Models\Doctor::create(['name' => 'Test Dentist', 'is_active' => true]);
+        $this->get(route('staff.visits.create'))->assertOk()->assertSeeText('Actual charge');
+        $this->post(route('staff.visits.store'), [
+            'patient_id' => $this->patient->id, 'doctor_id' => $doctor->id, 'visit_date' => '2026-09-25',
+            'procedures' => [['service_id' => $this->service->id, 'price' => '2000.00', 'notes' => 'Deep cleaning']],
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $visit = Visit::latest('id')->firstOrFail();
+        $this->assertEquals(2000, $visit->procedures()->firstOrFail()->price);
+        $this->assertEquals(1000, $this->service->fresh()->base_price);
+        $this->getJson(route('staff.payments.payable-items', ['patient_id' => $this->patient->id]))
+            ->assertOk()->assertJsonFragment(['type' => 'visit', 'id' => $visit->id, 'balance' => 2000]);
+        $this->post(route('staff.payments.record'), $this->payload(['target_id' => $visit->id, 'amount' => 2000]))
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('payments', ['visit_id' => $visit->id, 'amount' => 2000]);
+    }
+
+    public function test_edit_actual_charge_replaces_legacy_override_and_preserves_receipts(): void
+    {
+        $doctor = \App\Models\Doctor::create(['name' => 'Test Dentist', 'is_active' => true]);
+        $procedure = $this->visit->procedures()->firstOrFail();
+        $this->visit->update(['price' => 1000]);
+        $this->get(route('staff.visits.edit', $this->visit))->assertOk()->assertSeeText('Actual charge');
+        Payment::create(['visit_id' => $this->visit->id, 'amount' => 500, 'method' => 'Cash', 'payment_date' => now()]);
+        $data = ['patient_id' => $this->patient->id, 'doctor_id' => $doctor->id, 'visit_date' => '2026-09-25',
+            'procedures' => [['id' => $procedure->id, 'service_id' => $this->service->id, 'price' => '2000.00']]];
+        $this->put(route('staff.visits.update', $this->visit), $data)->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertNull($this->visit->fresh()->price);
+        $this->assertEquals(2000, $procedure->fresh()->price);
+        $this->getJson(route('staff.payments.payable-items', ['patient_id' => $this->patient->id]))
+            ->assertOk()->assertJsonPath('items.0.balance', 1500);
+        $data['procedures'][0]['price'] = '400.00';
+        $this->put(route('staff.visits.update', $this->visit), $data)->assertSessionHasErrors('procedures');
+        $this->assertEquals(2000, $procedure->fresh()->price);
+        $this->assertDatabaseCount('payments', 1);
+    }
+
+    public function test_visit_charge_validation_and_installment_price_protection(): void
+    {
+        $doctor = \App\Models\Doctor::create(['name' => 'Test Dentist', 'is_active' => true]);
+        $procedure = $this->visit->procedures()->firstOrFail();
+        $data = ['patient_id' => $this->patient->id, 'doctor_id' => $doctor->id, 'visit_date' => '2026-09-25',
+            'procedures' => [['id' => $procedure->id, 'service_id' => $this->service->id, 'price' => '-1']]];
+        foreach (['-1', '12.345', '100000000', 'invalid'] as $invalid) {
+            $data['procedures'][0]['price'] = $invalid;
+            $this->put(route('staff.visits.update', $this->visit), $data)->assertSessionHasErrors('procedures.0.price');
+        }
+        $this->plan();
+        $data['procedures'][0]['price'] = '2000.00';
+        $this->put(route('staff.visits.update', $this->visit), $data)->assertSessionHasErrors('procedures');
+        $this->assertEquals(1000, $procedure->fresh()->price);
+    }
+
     public function test_visit_payment_preserves_charge_and_does_not_create_a_visit(): void
     {
         $before = Visit::count();
@@ -84,6 +155,73 @@ class StaffPaymentsWorkflowTest extends TestCase
         $other = Patient::create(['first_name' => 'Other', 'last_name' => 'Patient']);
         $this->post(route('staff.payments.record'), $this->payload(['patient_id' => $other->id]))->assertSessionHasErrors('target_id');
         $this->assertDatabaseCount('payments', 0);
+    }
+
+    public function test_staff_can_delete_and_undo_a_visit_payment_and_balances_recover(): void
+    {
+        $this->post(route('staff.payments.record'), $this->payload(['amount' => 1000]))
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $payment = Payment::firstOrFail();
+        $this->get(route('staff.payments.index'))->assertOk()
+            ->assertSee(route('staff.payments.destroy', $payment), false)->assertSee('Delete payment');
+        $this->get(route('staff.payments.show', $payment))->assertOk()->assertSee('Delete payment');
+        $this->assertSame('completed', $this->visit->fresh()->status);
+        $this->delete(route('staff.payments.destroy', $payment), ['return' => route('staff.payments.index')])
+            ->assertRedirect(route('staff.payments.index'))->assertSessionHas('undo');
+        $this->assertSoftDeleted('payments', ['id' => $payment->id]);
+        $this->getJson(route('staff.payments.payable-items', ['patient_id' => $this->patient->id]))
+            ->assertOk()->assertJsonPath('items.0.balance', 1000);
+        $this->get(route('staff.payments.index'))->assertOk()->assertDontSee('PAY-00001');
+        $this->post(route('staff.payments.restore', $payment->id), ['return' => route('staff.payments.index')])
+            ->assertRedirect(route('staff.payments.index'));
+        $this->assertNotSoftDeleted('payments', ['id' => $payment->id]);
+        $this->assertSame('completed', $this->visit->fresh()->status);
+        $this->getJson(route('staff.payments.payable-items', ['patient_id' => $this->patient->id]))
+            ->assertOk()->assertJsonCount(0, 'items');
+    }
+
+    public function test_delete_installment_plan_hides_its_receipts_and_undo_restores_collections(): void
+    {
+        $plan = $this->plan(['visit_id' => null, 'total_cost' => 25000, 'downpayment' => 5000, 'balance' => 20000,
+            'start_date' => now()->toDateString()]);
+        $receipt = InstallmentPayment::create(['installment_plan_id' => $plan->id, 'month_number' => 0,
+            'amount' => 5000, 'method' => 'Cash', 'payment_date' => now(), 'notes' => 'Downpayment']);
+        $finance = app(\App\Services\FinancialService::class);
+        $this->assertEquals(5000, $finance->collectedOn(now()));
+        $this->get(route('staff.payments.index', ['tab' => 'plans']))->assertOk()
+            ->assertSee(route('staff.installments.destroy', $plan), false)->assertSeeText('Delete Plan');
+        $this->get(route('staff.installments.show', $plan))->assertOk()->assertSeeText('Delete Plan');
+        $this->delete(route('staff.installments.destroy', $plan), ['return' => route('staff.payments.index', ['tab' => 'plans'])])
+            ->assertRedirect(route('staff.payments.index', ['tab' => 'plans']))->assertSessionHas('undo');
+        $this->assertSoftDeleted('installment_plans', ['id' => $plan->id]);
+        $this->assertNotSoftDeleted('installment_payments', ['id' => $receipt->id]);
+        $this->assertEquals(0, $finance->collectedOn(now()));
+        $this->assertEquals(0, $finance->collectedBetween(now()->startOfMonth(), now()->endOfMonth()));
+        $this->assertEquals(0, $finance->summary()['active_plans']);
+        $this->get(route('staff.payments.index'))->assertOk()->assertDontSee('INS-00001');
+        $this->post(route('staff.installments.restore', $plan->id))->assertRedirect();
+        $this->assertNotSoftDeleted('installment_plans', ['id' => $plan->id]);
+        $this->assertEquals(5000, $finance->collectedOn(now()));
+        $this->assertEquals(5000, $receipt->fresh()->amount);
+        $this->assertDatabaseHas('patients', ['id' => $this->patient->id, 'deleted_at' => null]);
+        $this->assertDatabaseHas('visits', ['id' => $this->visit->id, 'deleted_at' => null]);
+    }
+
+    public function test_patient_account_cannot_delete_an_installment_plan(): void
+    {
+        $plan = $this->plan();
+        $this->actingAs(User::factory()->create(['role' => 'user', 'is_active' => true]))
+            ->delete(route('staff.installments.destroy', $plan))->assertForbidden();
+        $this->assertNotSoftDeleted('installment_plans', ['id' => $plan->id]);
+    }
+
+    public function test_patient_account_cannot_delete_a_visit_payment(): void
+    {
+        $payment = Payment::create(['visit_id' => $this->visit->id, 'amount' => 250,
+            'method' => 'Cash', 'payment_date' => now()]);
+        $this->actingAs(User::factory()->create(['role' => 'user', 'is_active' => true]))
+            ->delete(route('staff.payments.destroy', $payment))->assertForbidden();
+        $this->assertNotSoftDeleted('payments', ['id' => $payment->id]);
     }
 
     public function test_duplicate_submission_token_creates_one_receipt(): void

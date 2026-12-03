@@ -11,21 +11,22 @@ use App\Notifications\AppointmentApproved;
 use App\Notifications\AppointmentDeclined;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Validation\ValidationException;
 use Illuminate\Support\Collection;
 
 class BookingApprovalService
 {
-    private const BLOCKING = ['upcoming', 'approved', 'confirmed', 'scheduled'];
     private const CHAIRS = 2;
 
     public function __construct(private AdminAuditService $audit) {}
 
-    public function approve(Appointment $source, array $input, $actor = null): Appointment
+    /** @return array{appointment: Appointment, mail_attempted_successfully: bool} */
+    public function approve(Appointment $source, array $input, $actor = null): array
     {
-        $notify = false;
-        $appointment = DB::transaction(function () use ($source, $input, $actor, &$notify) {
+        $appointment = DB::transaction(function () use ($source, $input, $actor) {
+            BookingSchedule::lock();
             $appointment = Appointment::with(['user', 'service', 'doctor'])->lockForUpdate()->findOrFail($source->id);
             $this->assertPending($appointment);
 
@@ -50,7 +51,8 @@ class BookingApprovalService
             if ($changed && $note === '') $this->fail('staff_note', 'Add a reason when changing the dentist, date, or time.');
 
             if ($final['doctor_id']) $this->assertDentistEligible($appointment, $final['doctor_id']);
-            if (!$walkIn) $this->assertSlotAvailable($appointment, $final);
+            $duration = (int) ($input['duration_minutes'] ?? ($appointment->duration_minutes ?: BookingSchedule::SLOT_MINUTES));
+            if (!$walkIn) $this->assertSlotAvailable($appointment, $final, $duration);
 
             if (!$appointment->patient_id) $appointment->patient_id = $this->resolvePatient($appointment, $input['patient_id'] ?? null);
             $appointment->appointment_date = $final['appointment_date'];
@@ -58,26 +60,28 @@ class BookingApprovalService
             $appointment->doctor_id = $final['doctor_id'];
             $appointment->dentist_name = $final['doctor_id'] ? Doctor::whereKey($final['doctor_id'])->value('name') : null;
             $appointment->staff_note = $note ?: null;
-            if (!$walkIn && !$appointment->duration_minutes) $appointment->duration_minutes = 60;
+            if (!$walkIn) $appointment->duration_minutes = $duration;
             $appointment->status = $walkIn ? 'walked_in' : 'upcoming';
             $appointment->save();
-            $notify = true;
 
             if ($actor) $this->audit->record($actor, 'booking.approved', $appointment, 'Booking request approved.', $original,
                 $final + ['status' => $appointment->status], $note ?: null, $changed);
             return $appointment;
         });
 
-        if ($notify) $this->notify($appointment->fresh(['user', 'service', 'doctor']), new AppointmentApproved($appointment));
-        return $appointment->fresh(['user', 'service', 'doctor']);
+        return [
+            'appointment' => $appointment,
+            'mail_attempted_successfully' => $this->notify($appointment, new AppointmentApproved($appointment)),
+        ];
     }
 
-    public function decline(Appointment $source, string $reason, $actor = null): Appointment
+    public function decline(Appointment $source, string $reason, $actor = null): bool
     {
         $reason = trim($reason);
         if ($reason === '') $this->fail('staff_note', 'Enter a reason for declining this request.');
 
         $appointment = DB::transaction(function () use ($source, $reason, $actor) {
+            BookingSchedule::lock();
             $appointment = Appointment::with(['user', 'service', 'doctor'])->lockForUpdate()->findOrFail($source->id);
             $this->assertPending($appointment);
             $appointment->staff_note = $reason;
@@ -88,8 +92,7 @@ class BookingApprovalService
             return $appointment;
         });
 
-        $this->notify($appointment, new AppointmentDeclined($appointment));
-        return $appointment;
+        return $this->notify($appointment, new AppointmentDeclined($appointment));
     }
 
     public function void(Appointment $source, string $reason, $actor): Appointment
@@ -97,6 +100,7 @@ class BookingApprovalService
         $reason = trim($reason);
         if ($reason === '') $this->fail('reason', 'Enter an internal reason for voiding this request.');
         return DB::transaction(function () use ($source, $reason, $actor) {
+            BookingSchedule::lock();
             $appointment = Appointment::lockForUpdate()->findOrFail($source->id);
             $this->assertPending($appointment);
             if (Visit::withTrashed()->where('source_appointment_id', $appointment->id)->exists()) {
@@ -128,7 +132,7 @@ class BookingApprovalService
         }
     }
 
-    private function assertSlotAvailable(Appointment $appointment, array $slot): void
+    private function assertSlotAvailable(Appointment $appointment, array $slot, int $duration): void
     {
         $date = $slot['appointment_date'];
         $time = $slot['appointment_time'];
@@ -142,12 +146,13 @@ class BookingApprovalService
         $start = Carbon::parse("$date $time", config('app.timezone'));
         $open = Carbon::parse("$date " . ($doctor?->work_start_time ?: '09:00'), config('app.timezone'));
         $close = Carbon::parse("$date " . ($doctor?->work_end_time ?: '17:00'), config('app.timezone'));
-        if ($start->lt($open) || $start->copy()->addHour()->gt($close)) $this->fail('appointment_time', 'That time is outside the dentist schedule.');
+        $candidateEnd = $start->copy()->addMinutes($duration);
+        if ($day === 7 || $start->lt($open) || $candidateEnd->gt($close)) $this->fail('appointment_time', 'That time is outside the dentist schedule.');
         if ($start->isToday() && $start->lt(now(config('app.timezone'))->addHour())) $this->fail('appointment_time', 'That time does not meet the one-hour booking lead time.');
 
-        $blocking = Appointment::whereDate('appointment_date', $date)->whereIn('status', self::BLOCKING)
-            ->whereKeyNot($appointment->id)->lockForUpdate()->get();
-        $candidateEnd = $start->copy()->addHour();
+        $blocking = Appointment::whereDate('appointment_date', $date)
+            ->where(fn ($query) => $query->whereNull('status')->orWhereIn('status', BookingSchedule::BLOCKING_STATUSES))
+            ->whereKeyNot($appointment->id)->get();
         $overlapping = $blocking->filter(function ($row) use ($date, $start, $candidateEnd) {
             if (!$row->appointment_time) return false;
             $bookedStart = Carbon::parse($date.' '.$row->appointment_time, config('app.timezone'));
@@ -179,10 +184,10 @@ class BookingApprovalService
         if ($selectedId === 'new') return $this->createPatient($appointment);
         if ($selectedId !== null && $selectedId !== '') {
             $selected = $matches->firstWhere('id', (int) $selectedId);
-            if (!$selected) $this->fail('patient_id', 'Select a patient from the matching records.');
+            if (!$selected) $this->fail('patient_id', 'Choose the correct patient from the list, or choose “Create a new patient record” if none match.');
             return $selected->id;
         }
-        if ($matches->isNotEmpty()) $this->fail('patient_id', 'Matching clinic records need review. Use Edit & Approve to confirm the correct patient or create a new record.');
+        if ($matches->isNotEmpty()) $this->fail('patient_id', 'We found patient records with the same phone number or email. Open “Review & Approve” and choose the right patient. If none match, choose “Create a new patient record.”');
         return $this->createPatient($appointment);
     }
 
@@ -214,10 +219,26 @@ class BookingApprovalService
         ])->id;
     }
 
-    private function notify(Appointment $appointment, object $notification): void
+    private function notify(Appointment $appointment, object $notification): bool
     {
-        if ($appointment->user) $appointment->user->notify($notification);
-        elseif ($appointment->public_email) Notification::route('mail', $appointment->public_email)->notify($notification);
+        try {
+            if ($appointment->user?->email) {
+                $appointment->user->notify($notification);
+            } elseif ($appointment->public_email) {
+                Notification::route('mail', $appointment->public_email)->notify($notification);
+            } else {
+                return false;
+            }
+
+            return true;
+        } catch (\Throwable $error) {
+            Log::error('Booking decision email failed.', [
+                'appointment_id' => $appointment->id,
+                'notification' => $notification::class,
+                'exception_type' => $error::class,
+            ]);
+            return false;
+        }
     }
 
     private function date($value): ?string { return $value ? Carbon::parse($value)->toDateString() : null; }

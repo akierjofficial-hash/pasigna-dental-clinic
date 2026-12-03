@@ -44,10 +44,53 @@ class BookingRequestDecisionTest extends TestCase
         $this->actingAs($staff)->postJson(route('staff.approvals.approve', $appointment))->assertStatus(422)
             ->assertJsonPath('errors.appointment_time.0', 'Select a time before approving.');
         $this->actingAs($staff)->postJson(route('staff.approvals.approve', $appointment), [
-            'appointment_time' => '10:00', 'staff_note' => 'A time was needed for this scheduled request.',
+            'appointment_time' => '10:00', 'duration_minutes' => 90,
+            'staff_note' => 'A time was needed for this scheduled request.',
         ])->assertOk();
         $this->assertSame('upcoming', $appointment->fresh()->status);
         $this->assertNotNull($appointment->fresh()->appointment_time);
+        $this->assertSame(90, (int) $appointment->fresh()->duration_minutes);
+    }
+
+    public function test_mail_failure_does_not_turn_saved_booking_decisions_into_server_errors(): void
+    {
+        $staff = User::factory()->create(['role' => 'staff', 'is_active' => true]);
+        $this->actingAs($staff);
+        Notification::shouldReceive('send')->with(
+            \Mockery::type(\Illuminate\Notifications\AnonymousNotifiable::class),
+            \Mockery::type(\Illuminate\Notifications\Notification::class)
+        )->twice()
+            ->andThrow(new \Symfony\Component\Mime\Exception\RfcComplianceException('Invalid sender'));
+
+        $approved = $this->booking(null, true);
+        $this->postJson(route('staff.approvals.approve', $approved))->assertOk()
+            ->assertJsonPath('message', 'Walk-in request approved; no time was reserved. The patient email was not sent.');
+        $this->assertSame('walked_in', $approved->fresh()->status);
+
+        $declined = $this->booking(null, true);
+        $this->postJson(route('staff.approvals.decline', $declined), ['staff_note' => 'Please choose a different date.'])
+            ->assertOk()->assertJsonPath('message', 'Booking declined. The patient email was not sent.');
+        $this->assertSame('declined', $declined->fresh()->status);
+    }
+
+    public function test_booking_decision_emails_embed_the_clinic_logo(): void
+    {
+        config(['mail.default' => 'array', 'mail.from.address' => 'clinic@example.test']);
+        $channel = new \Illuminate\Notifications\Channels\MailChannel(
+            new \Illuminate\Mail\MailManager($this->app),
+            $this->app->make(\Illuminate\Mail\Markdown::class)
+        );
+        $booking = $this->booking(45, false);
+        $recipient = Notification::route('mail', 'patient@example.test');
+
+        foreach ([new \App\Notifications\AppointmentApproved($booking), new \App\Notifications\AppointmentDeclined($booking)] as $notification) {
+            $email = $channel->send($recipient, $notification)->getSymfonySentMessage()->getOriginalMessage();
+            $this->assertCount(1, $email->getAttachments());
+            $logo = $email->getAttachments()[0];
+            $this->assertSame('image/jpeg', $logo->getMediaType().'/'.$logo->getMediaSubtype());
+            $this->assertStringContainsString('src="cid:'.$logo->getContentId().'"', $email->getHtmlBody());
+            $this->assertStringContainsString(config('clinic.name'), $email->getTextBody());
+        }
     }
 
     public function test_explicit_walk_in_service_with_legacy_duration_is_untimed(): void

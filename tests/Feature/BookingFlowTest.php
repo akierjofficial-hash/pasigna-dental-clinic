@@ -18,7 +18,7 @@ class BookingFlowTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_pending_bookings_do_not_block_slot_availability(): void
+    public function test_pending_bookings_reserve_chair_capacity(): void
     {
         $this->travelTo(Carbon::parse('2026-09-28 09:00:00', config('app.timezone')));
         $user = User::factory()->create([
@@ -36,11 +36,11 @@ class BookingFlowTest extends TestCase
         $patient = $this->makePatient();
         $date = now()->addDays(5)->toDateString();
 
-        // Two pending rows at 14:00 should NOT block this slot.
+        // Two pending rows reserve both chairs.
         $this->makeAppointment($patient->id, $service->id, $date, '14:00:00', 'pending');
         $this->makeAppointment($patient->id, $service->id, $date, '14:00:00', 'pending');
 
-        // Two approved/upcoming rows at 15:00 should block this slot.
+        // Two approved/upcoming rows also reserve both chairs.
         $this->makeAppointment($patient->id, $service->id, $date, '15:00:00', 'upcoming');
         $this->makeAppointment($patient->id, $service->id, $date, '15:00:00', 'upcoming');
 
@@ -53,8 +53,8 @@ class BookingFlowTest extends TestCase
         $slots = $response->json('slots');
 
         $this->assertIsArray($slots);
-        $this->assertContains('14:00', $slots, 'Pending bookings should not lock slots.');
-        $this->assertNotContains('15:00', $slots, 'Approved/upcoming bookings should still lock slots.');
+        $this->assertNotContains('13:45', $slots, 'Pending bookings should reserve slots.');
+        $this->assertNotContains('15:15', $slots, 'Approved/upcoming bookings should still lock slots.');
     }
 
     public function test_slots_are_computed_per_selected_dentist_schedule(): void
@@ -79,8 +79,8 @@ class BookingFlowTest extends TestCase
             'name' => 'Doctor A',
             'is_active' => true,
             'working_days' => [1, 2, 3, 4, 5, 6],
-            'work_start_time' => '09:00:00',
-            'work_end_time' => '17:00:00',
+            'work_start_time' => '08:00:00',
+            'work_end_time' => '18:00:00',
         ]);
 
         $doctorB = Doctor::create([
@@ -92,7 +92,8 @@ class BookingFlowTest extends TestCase
         ]);
 
         // Doctor A already has 13:00 occupied.
-        $this->makeAppointment($patient->id, $service->id, $date, '13:00:00', 'upcoming', $doctorA->id);
+        $reservation = $this->makeAppointment($patient->id, $service->id, $date, '13:00:00', 'pending', $doctorA->id);
+        $reservation->update(['duration_minutes' => 45]);
 
         $slotsForA = $this->actingAs($user)
             ->getJson(route('public.booking.slots', [
@@ -101,6 +102,8 @@ class BookingFlowTest extends TestCase
                 'doctor_id' => $doctorA->id,
             ]))
             ->assertOk()
+            ->assertJsonPath('meta.step_minutes', 45)
+            ->assertJsonPath('alternatives.13:00', [$doctorB->name])
             ->json('slots');
 
         $slotsForB = $this->actingAs($user)
@@ -113,12 +116,83 @@ class BookingFlowTest extends TestCase
             ->json('slots');
 
         $this->assertNotContains('13:00', $slotsForA, 'Selected dentist should not show own occupied hour.');
+        $this->assertContains('13:45', $slotsForA);
+        $this->assertNotContains('08:00', $slotsForA, 'Public booking must not start before clinic hours.');
+        $this->assertNotContains('17:00', $slotsForA, 'Public booking must end by clinic closing time.');
         $this->assertContains('13:00', $slotsForB, 'Another dentist can still show the same hour when free.');
         $this->assertNotContains('09:00', $slotsForB, 'Dentist B starts at 1:00 PM, so morning slots must be hidden.');
+
+        $request = [
+            'date' => $date, 'time' => '13:00', 'doctor_id' => $doctorA->id,
+            'full_name' => 'Test Patient', 'contact' => '09123456789',
+            'address' => 'Test address', 'birthdate' => '1995-01-01',
+        ];
+        $this->postJson(route('public.booking.store', $service), $request)
+            ->assertUnprocessable()->assertJsonValidationErrors('time');
+        $this->assertDatabaseCount('appointments', 1);
+
+        $reservation->update(['status' => 'declined']);
+        $this->getJson(route('public.booking.slots', [
+            'service' => $service->id, 'date' => $date, 'doctor_id' => $doctorA->id,
+        ]))->assertOk()->assertJsonFragment(['13:00']);
+    }
+
+    public function test_sunday_is_closed_even_if_a_dentist_schedule_includes_it(): void
+    {
+        $this->travelTo(Carbon::parse('2026-09-28 09:00:00', config('app.timezone')));
+        $user = User::factory()->create(['role' => 'user', 'is_active' => true]);
+        $service = Service::create([
+            'name' => 'Consultation',
+            'base_price' => 600,
+            'allow_custom_price' => false,
+            'duration_minutes' => 60,
+        ]);
+        $doctor = Doctor::create([
+            'name' => 'Dr. Sunday Schedule',
+            'is_active' => true,
+            'working_days' => [1, 2, 3, 4, 5, 6, 7],
+            'work_start_time' => '09:00:00',
+            'work_end_time' => '17:00:00',
+        ]);
+        $sunday = '2026-10-04';
+
+        $this->actingAs($user)
+            ->getJson(route('public.booking.slots', [
+                'service' => $service->id,
+                'date' => $sunday,
+                'doctor_id' => $doctor->id,
+            ]))
+            ->assertOk()
+            ->assertJsonPath('slots', []);
+
+        $this->actingAs($user)
+            ->getJson(route('public.booking.doctors', [
+                'service' => $service->id,
+                'date' => $sunday,
+            ]))
+            ->assertOk()
+            ->assertJsonPath('doctors.0.available', false);
+
+        $this->actingAs($user)
+            ->from(route('public.booking.create', $service))
+            ->post(route('public.booking.store', $service), [
+                'date' => $sunday,
+                'time' => '10:00',
+                'doctor_id' => $doctor->id,
+                'full_name' => 'Booking Patient',
+                'contact' => '09123456789',
+                'address' => 'Sample Address',
+                'birthdate' => '1995-01-01',
+            ])
+            ->assertRedirect(route('public.booking.create', $service))
+            ->assertSessionHasErrors('date');
+
+        $this->assertDatabaseCount('appointments', 0);
     }
 
     public function test_unavailable_dentist_has_no_slots_and_booking_is_blocked_for_that_date(): void
     {
+        $this->travelTo(Carbon::parse('2026-09-28 09:00:00', config('app.timezone')));
         $user = User::factory()->create([
             'role' => 'user',
             'is_active' => true,
@@ -260,7 +334,7 @@ class BookingFlowTest extends TestCase
 
         $response = $this->actingAs($user)->post(route('public.booking.store', $service->id), [
             'date' => $date,
-            'time' => '11:00',
+            'time' => '11:15',
             'full_name' => 'Updated User Name',
             'contact' => '09123456789',
             'address' => 'Updated Address',
@@ -286,7 +360,8 @@ class BookingFlowTest extends TestCase
         $this->assertSame((int) $existing->id, (int) $pending->first()->id, 'Existing pending row should be reused.');
 
         $updatedTime = Carbon::parse($pending->first()->appointment_time)->format('H:i');
-        $this->assertSame('11:00', $updatedTime);
+        $this->assertSame('11:15', $updatedTime);
+        $this->assertSame(45, (int) $pending->first()->duration_minutes);
     }
 
     public function test_user_can_open_edit_page_for_own_pending_booking(): void

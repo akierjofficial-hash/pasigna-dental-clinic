@@ -1,5 +1,10 @@
 @extends('layouts.staff')
 
+@push('styles')
+<link rel="stylesheet" href="{{ asset('css/visit-procedures.css') }}">
+@endpush
+
+@include('staff.partials.patient-select-assets')
 @section('content')
 
 <style>
@@ -17,8 +22,8 @@
         --muted: var(--kt-muted);
         --muted2: rgba(148,163,184,.8);
 
-        --brand1: #0d6efd;
-        --brand2: #1e90ff;
+        --brand1: var(--pd-deep);
+        --brand2: var(--pd-primary);
 
         --danger: #f87171;
         --dangerBg: rgba(248,113,113,.16);
@@ -531,7 +536,7 @@
         min-width: 20px;
         height: 20px;
         border-radius: 999px;
-        background: #0d6efd;
+        background: var(--pd-deep);
         color:#fff;
         font-size: 11px;
         font-weight: 950;
@@ -585,9 +590,6 @@
 </style>
 
 {{-- Tom Select CDN (no jQuery) --}}
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/tom-select@2.3.1/dist/css/tom-select.bootstrap5.min.css">
-<script src="https://cdn.jsdelivr.net/npm/tom-select@2.3.1/dist/js/tom-select.complete.min.js"></script>
-
 <div class="page-wrap">
     <div class="page-head form-max">
         <div>
@@ -647,7 +649,7 @@
                         <label class="form-labelx">Patient <span class="text-danger">*</span></label>
 
                         {{-- ✅ Searchable dropdown --}}
-                        <select name="patient_id" id="patientSelect" class="selectx" required>
+                        <select data-patient-search name="patient_id" id="patientSelect" class="selectx" required>
                             <option value="">-- Select Patient --</option>
                             @foreach($patients as $patient)
                                 <option value="{{ $patient->id }}"
@@ -740,8 +742,7 @@
 
                         <div class="proc-shell">
                             <div class="proc-grid">
-                                <div>
-                                    <label class="form-labelx">Service <span class="text-danger">*</span></label>
+                                <div class="proc-service"><label class="form-labelx">Service <span class="text-danger">*</span></label>
                                     <select id="serviceSelect" class="selectx">
                                         <option value="">-- Select Service --</option>
                                         @foreach($services as $service)
@@ -749,18 +750,18 @@
                                         @endforeach
                                     </select>
                                 </div>
-                                <div id="recementPriceWrap" hidden>
-                                    <label class="form-labelx" for="recementPrice">Recement actual charge (₱)</label>
+                                <div id="recementPriceWrap" class="proc-charge">
+                                    <label class="form-labelx" for="recementPrice">Actual charge (₱)</label>
                                     <input type="number" id="recementPrice" class="inputx" min="0" max="99999999.99" step="0.01" value="500.00">
+
                                 </div>
-                                <div id="recementContextWrap" hidden>
+                                <div id="recementContextWrap" class="proc-context" hidden>
                                     <label class="form-labelx" for="recementContext">Related braces visit or plan (optional)</label>
                                     <select id="recementContext" class="selectx"><option value="">No linked braces record</option></select>
                                     <div class="helptext">Context only. Recement is charged outside the braces plan.</div>
                                 </div>
 
-                                <div>
-                                    <label class="form-labelx">Tooth #</label>
+                                <div class="proc-tooth"><label class="form-labelx">Tooth #</label>
                                     <input type="text" id="toothInput" class="inputx" placeholder="11 (or select above)" autocomplete="off">
                                 </div>
 
@@ -774,19 +775,18 @@
                                     <input type="text" id="shadeInput" class="inputx" placeholder="A1">
                                 </div>
 
-                                <div>
-                                    <label class="form-labelx">Notes</label>
+                                <div class="proc-notes"><label class="form-labelx">Notes</label>
                                     <input type="text" id="noteInput" class="inputx" placeholder="Optional">
                                 </div>
 
-                                <div class="d-grid">
+                                <div class="d-grid proc-add">
                                     <button type="button" id="addProcedureBtn" class="btn-primaryx">
                                         <i class="fa fa-plus"></i> Add
                                     </button>
                                 </div>
                             </div>
 
-                            <div class="helptext mt-2">
+                            <div class="helptext proc-help">The charge defaults to the service price and applies to each added row. Adjust it for this visit and explain in Notes.<br>
                                 <span class="pill">Tip</span>
                                 If you selected multiple teeth, clicking <strong>Add</strong> will create one row per tooth.
                             </div>
@@ -846,15 +846,7 @@
 (() => {
     // ✅ Searchable Patient Dropdown (Tom Select)
     const patientSelectEl = document.getElementById('patientSelect');
-    if (patientSelectEl && window.TomSelect) {
-        new TomSelect(patientSelectEl, {
-            create: false,
-            placeholder: 'Search patient…',
-            allowEmptyOption: true,
-            maxOptions: 5000,
-            sortField: [{ field: "text", direction: "asc" }],
-        });
-    }
+
 
     let procedures = [];
     const selectedTeeth = new Set();
@@ -949,7 +941,7 @@
             alert('Please select a service.');
             return;
         }
-        if (isRecement && (recementPrice.value === '' || Number(recementPrice.value) < 0)) {
+        if (recementPrice.value === '' || !recementPrice.checkValidity()) {
             flashInvalid(recementPrice);
             recementPrice.focus();
             return;
@@ -968,7 +960,7 @@
                 surface: surfaceInput.value.trim(),
                 shade: shadeInput.value.trim(),
                 notes: noteInput.value.trim(),
-                price: isRecement ? recementPrice.value : '',
+                price: recementPrice.value,
                 related_context: isRecement ? recementContext.value : '',
                 related_label: isRecement && recementContext.value ? recementContext.selectedOptions[0]?.text : '',
             });
@@ -1006,7 +998,8 @@
     }
     serviceSelect.addEventListener('change', () => {
         const isRecement = serviceSelect.selectedOptions[0]?.dataset.recement === '1';
-        recementPriceWrap.hidden = !isRecement;
+        recementPriceWrap.hidden = false;
+        recementPrice.value = serviceSelect.selectedOptions[0]?.dataset.price || '0.00';
         recementContextWrap.hidden = !isRecement;
         if (isRecement) {
             recementPrice.value = serviceSelect.selectedOptions[0]?.dataset.price || '500.00';

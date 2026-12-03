@@ -8,16 +8,21 @@
     <meta name="csrf-token" content="{{ csrf_token() }}">
     <meta name="vapid-public-key" content="{{ config('webpush.vapid.public_key') }}">
 
-    <title>Krys&Tell</title>
+    @php
+        $routeName = request()->route()?->getName() ?? '';
+        $staffPageTitle = Illuminate\Support\Str::headline(explode('.', $routeName)[1] ?? 'Staff');
+    @endphp
+    <title>@yield('title', $staffPageTitle) | {{ config('clinic.name') }}</title>
 
     {{-- ✅ PWA (Installable App) --}}
     <link rel="manifest" href="/manifest.json">
-    <meta name="theme-color" content="#B07C58">
+    <meta name="theme-color" content="{{ config('clinic.colors.deep') }}">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
-    <meta name="apple-mobile-web-app-title" content="Krys&Tell">
-    <link rel="apple-touch-icon" href="{{ asset('images/favicon.png') }}">
-    <link rel="icon" type="image/png" href="{{ asset('images/favicon.png') }}">
+    <meta name="apple-mobile-web-app-title" content="{{ config('clinic.name') }}">
+    <link rel="apple-touch-icon" href="{{ asset(config('clinic.favicon')) }}">
+    <link rel="icon" type="image/png" href="{{ asset(config('clinic.favicon')) }}">
+    @include('partials.clinic-theme-vars')
 
     <!-- Google Font -->
     <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Manrope:wght@500;700;800&family=Poppins:wght@300;400;500;600;700&display=swap"
@@ -30,7 +35,7 @@
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css">
     @stack('styles')
     {{-- Early load prevents a flash of legacy styling; the final link below fixes cascade order. --}}
-    <link rel="stylesheet" href="{{ asset('css/staff-app.css') }}?v=2">
+    <link rel="stylesheet" href="{{ asset('css/staff-app.css') }}?v={{ @filemtime(public_path('css/staff-app.css')) }}">
     <link rel="stylesheet" href="{{ asset('css/kt-loading.css') }}?v=1">
     <link rel="stylesheet" href="{{ asset('css/kt-required-fields.css') }}?v=2">
     {{-- ✅ IMPORTANT: removed "defer" so Bootstrap is available for inline scripts --}}
@@ -40,7 +45,7 @@
 
     <style>
     /* ==========================================================
-           Krys & Tell — Staff Layout (Dark mode FIXED FOR REAL)
+           Pasigna Dental Clinic staff layout
            + Motion Pack (loader, modal confirm, toasts, micro-animations)
            ========================================================== */
 
@@ -826,11 +831,8 @@
         color: #d97706;
     }
     </style>
+    <link rel="stylesheet" href="{{ asset('css/pasigna-internal.css') }}?v={{ @filemtime(public_path('css/pasigna-internal.css')) }}">
 </head>
-
-@php
-$routeName = request()->route() ? request()->route()->getName() : '';
-@endphp
 
 <body class="kt-staff" data-page="{{ $routeName }}" data-kt-live-scope="@yield('kt_live_scope')"
     data-kt-live-snapshot-url="{{ route('staff.live.snapshot') }}"
@@ -853,11 +855,11 @@ $routeName = request()->route() ? request()->route()->getName() : '';
             <div class="brand">
                 <div class="brand-left">
                     <div class="logo">
-                        <img src="{{ asset('images/krysandtelllogo.jpg') }}" alt="Krys & Tell Logo">
+                        <img src="{{ asset(config('clinic.logo')) }}" alt="" width="44" height="44">
                     </div>
 
                     <div>
-                        <h4>Krys & Tell</h4>
+                        <h4>{{ config('clinic.name') }}</h4>
                         <small>Clinic Management</small>
                     </div>
                 </div>
@@ -1017,7 +1019,7 @@ $routeName = request()->route() ? request()->route()->getName() : '';
                         </div>
 
                         {{-- Flash message --}}
-                        <div id="approvalFlash" class="px-3 pt-3 d-none"></div>
+                        <div id="approvalFlash" class="px-3 pt-3 d-none" aria-live="polite"></div>
 
                         <div class="kt-pop-body" id="approvalList">
                             @if($pendingItems->isEmpty())
@@ -1068,7 +1070,7 @@ $routeName = request()->route() ? request()->route()->getName() : '';
                                             {{-- ✅ Edit button --}}
                                             <a class="btn btn-mini btn-edit"
                                                 href="{{ route('staff.approvals.index', ['edit' => $a->id]) }}">
-                                                <i class="fa-solid fa-pen-to-square me-1"></i> Edit
+                                                <i class="fa-solid fa-pen-to-square me-1"></i> Review &amp; Approve
                                             </a>
 
                                             <form class="approval-form" data-action="approve" method="POST"
@@ -1691,7 +1693,8 @@ $routeName = request()->route() ? request()->route()->getName() : '';
 
             <!-- ✅ Global Loader (CONTENT ONLY) -->
             {{-- Loaded after legacy page styles so the Staff design system remains authoritative. --}}
-            <link rel="stylesheet" href="{{ asset('css/staff-app.css') }}?v=2">
+            <link rel="stylesheet" href="{{ asset('css/staff-app.css') }}?v={{ @filemtime(public_path('css/staff-app.css')) }}">
+            <link rel="stylesheet" href="{{ asset('css/pasigna-internal.css') }}?v={{ @filemtime(public_path('css/pasigna-internal.css')) }}">
 
         </div>
     </div>
@@ -1941,20 +1944,25 @@ $routeName = request()->route() ? request()->route()->getName() : '';
         }
     }
 
-    function showFlash(type, text) {
+    function showFlash(type, text, reviewUrl = null) {
         if (!flashEl) return;
 
         flashEl.classList.remove('d-none');
+        const reviewLink = reviewUrl
+            ? `<a class="alert-link d-block mt-2" href="${escapeHtml(reviewUrl)}">Review &amp; Approve</a>`
+            : '';
         flashEl.innerHTML = `
             <div class="alert alert-${type} py-2 px-3 mb-0" style="font-size:13px;">
+                ${reviewUrl ? '<strong class="d-block mb-1">Choose the right patient first</strong>' : ''}
                 ${escapeHtml(text)}
+                ${reviewLink}
             </div>
         `;
 
         window.clearTimeout(showFlash._t);
-        showFlash._t = window.setTimeout(() => flashEl.classList.add('d-none'), 2500);
-
-        window.KTToast?.show(type, type === 'danger' ? 'Error' : 'Success', text, 2400);
+        if (type === 'success') {
+            showFlash._t = window.setTimeout(() => flashEl.classList.add('d-none'), 2500);
+        }
     }
 
     function ensureEmptyState() {
@@ -1996,7 +2004,12 @@ $routeName = request()->route() ? request()->route()->getName() : '';
             const data = await res.json().catch(() => ({}));
 
             if (!res.ok || data.ok === false) {
-                showFlash('danger', data.message || 'Action failed. Please try again.');
+                const reviewId = Number(item?.dataset.approvalId);
+                if (action === 'approve' && data.errors?.patient_id && reviewId > 0) {
+                    showFlash('warning', 'We found patient records with the same phone number or email. Check the list and pick the right person, or create a new record if none match.', `${approvalsIndexUrl}?edit=${reviewId}`);
+                } else {
+                    showFlash('danger', data.message || 'We couldn’t finish. Please try again.');
+                }
                 restoreButton?.();
                 btns.forEach(b => b.disabled = false);
                 return;
@@ -2072,7 +2085,7 @@ $routeName = request()->route() ? request()->route()->getName() : '';
 
                     <div class="kt-actions">
                         <a class="btn btn-mini btn-edit" href="${approvalsIndexUrl}?edit=${id}">
-                            <i class="fa-solid fa-pen-to-square me-1"></i> Edit
+                            <i class="fa-solid fa-pen-to-square me-1"></i> Review &amp; Approve
                         </a>
 
                         <form class="approval-form" data-action="approve" method="POST" action="${approveUrl}">

@@ -14,9 +14,12 @@ abstract class BookingRequestController extends Controller
 {
     protected string $scope;
 
-    public function index()
+    public function index(Request $request)
     {
-        $requests = Appointment::with(['patient', 'service', 'doctor'])->where('status', 'pending')->latest()->paginate(12);
+        $editId = $request->integer('edit');
+        $requests = Appointment::with(['patient', 'service', 'doctor'])->where('status', 'pending')
+            ->when($editId > 0, fn ($query) => $query->orderByRaw('CASE WHEN id = ? THEN 0 ELSE 1 END', [$editId]))
+            ->latest()->paginate(12);
         $doctors = Doctor::active()->orderBy('name')->get();
         $doctorRequired = $doctors->isNotEmpty();
         return view($this->scope.'.approvals.index', compact('requests', 'doctors', 'doctorRequired'));
@@ -77,11 +80,15 @@ abstract class BookingRequestController extends Controller
                 'doctor_id' => ['nullable', 'integer', 'exists:doctors,id'],
                 'appointment_date' => ['nullable', 'date', 'after_or_equal:today'],
                 'appointment_time' => ['nullable', 'date_format:H:i'],
+                'duration_minutes' => ['nullable', 'integer', 'min:45', 'max:480'],
                 'staff_note' => ['nullable', 'string', 'max:2000'],
                 'patient_id' => ['nullable', 'string', 'max:20'],
             ]);
             $approved = $approvals->approve($appointment, $data, $request->user());
-            return $approved->status === 'walked_in' ? 'Walk-in request approved; no time was reserved.' : 'Booking approved.';
+            $message = $approved['appointment']->status === 'walked_in'
+                ? 'Walk-in request approved; no time was reserved.'
+                : 'Booking approved.';
+            return $approved['mail_attempted_successfully'] ? $message : $message.' The patient email was not sent.';
         });
     }
 
@@ -89,8 +96,8 @@ abstract class BookingRequestController extends Controller
     {
         return $this->decision($request, function () use ($request, $appointment, $approvals) {
             $data = $request->validate(['staff_note' => ['required', 'string', 'max:500']]);
-            $approvals->decline($appointment, $data['staff_note'], $request->user());
-            return 'Booking declined and patient notified.';
+            $notified = $approvals->decline($appointment, $data['staff_note'], $request->user());
+            return $notified ? 'Booking declined.' : 'Booking declined. The patient email was not sent.';
         });
     }
 

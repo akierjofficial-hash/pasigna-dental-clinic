@@ -463,11 +463,13 @@
                         <option value="">Select time</option>
                     </select>
                     <div class="small text-muted mt-1" id="eaTimeHelp"></div>
+                    <label class="form-label mt-2" for="eaDuration">Duration override (minutes)</label>
+                    <input class="form-control" type="number" id="eaDuration" min="45" max="480" step="1" placeholder="Keep current duration">
                 </div>
                 <div class="col-12" id="eaPatientMatchWrap" hidden>
-                    <label class="form-label" for="eaPatientMatch">Clinic patient record</label>
-                    <select class="form-select" id="eaPatientMatch" name="patient_id"></select>
-                    <div class="small text-muted mt-1">Confirm the patient before linking. Shared contact details do not prove identity.</div>
+                    <label class="form-label fw-bold" for="eaPatientMatch">Who is this booking for?</label>
+                    <select class="form-select" id="eaPatientMatch" name="patient_id" aria-describedby="eaPatientMatchHelp"></select>
+                    <div id="eaPatientMatchHelp" class="small text-muted mt-1">Check the name and date of birth before choosing. If none of the records match, choose “Create a new patient record.”</div>
                 </div>
 
                 <div class="col-12">
@@ -736,7 +738,7 @@
             return;
         }
 
-        const url = `${slotsBase}/${encodeURIComponent(serviceId)}/slots?date=${encodeURIComponent(date)}${doctorId ? `&doctor_id=${encodeURIComponent(doctorId)}` : ''}`;
+        const url = `${slotsBase}/${encodeURIComponent(serviceId)}/slots?date=${encodeURIComponent(date)}${doctorId ? `&doctor_id=${encodeURIComponent(doctorId)}` : ''}&appointment_id=${encodeURIComponent(eaAppointmentId.value)}`;
 
         try{
             eaTime.disabled = true;
@@ -1027,7 +1029,7 @@
             const candidates = (await response.json()).items || [];
             if (candidates.length) {
                 matchWrap.hidden = false;
-                matchSelect.innerHTML = '<option value="">Confirm patient record</option>' + candidates.map(p =>
+                matchSelect.innerHTML = '<option value="">Choose a patient</option>' + candidates.map(p =>
                     `<option value="${esc(p.id)}">${esc(p.name)} · #${esc(p.id)} · DOB ${esc(p.birthdate || 'unknown')} · ${esc(p.contact || p.email || 'no contact')}</option>`
                 ).join('') + '<option value="new">Create a new patient record</option>';
             }
@@ -1048,6 +1050,7 @@
         };
 
         eaApproveUrl.value = approveUrl;
+        document.getElementById('eaDuration').value = '';
         eaServiceId.value = serviceId;
         eaAppointmentId.value = apptId;
         if (eaIsWalkInRequest) eaIsWalkInRequest.value = isWalkInRequest ? '1' : '0';
@@ -1136,6 +1139,8 @@
         fd.append('doctor_id', eaDoctor?.value || '');
         fd.append('appointment_date', eaDate?.value || '');
         fd.append('appointment_time', eaTime?.disabled ? '' : (eaTime?.value || ''));
+        const duration = document.getElementById('eaDuration').value;
+        if (!eaTime?.disabled && duration) fd.append('duration_minutes', duration);
         fd.append('staff_note', eaNote?.value || '');
         fd.append('patient_id', document.getElementById('eaPatientMatch')?.value || '');
 

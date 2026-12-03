@@ -1,5 +1,10 @@
 @extends('layouts.staff')
 
+@push('styles')
+<link rel="stylesheet" href="{{ asset('css/visit-procedures.css') }}">
+@endpush
+
+@include('staff.partials.patient-select-assets')
 @section('content')
 
 <style>
@@ -17,8 +22,8 @@
         --muted: var(--kt-muted);
         --muted2: rgba(148,163,184,.80);
 
-        --brand1: #0d6efd;
-        --brand2: #1e90ff;
+        --brand1: var(--pd-deep);
+        --brand2: var(--pd-primary);
 
         --danger: #f87171;
         --dangerBg: rgba(248,113,113,.16);
@@ -478,7 +483,7 @@
         min-width: 20px;
         height: 20px;
         border-radius: 999px;
-        background: #0d6efd;
+        background: var(--pd-deep);
         color:#fff;
         font-size: 11px;
         font-weight: 950;
@@ -545,7 +550,7 @@
                     {{-- Patient --}}
                     <div class="col-md-6">
                         <label class="form-labelx">Patient <span class="text-danger">*</span></label>
-                        <select name="patient_id" class="selectx" required>
+                        <select data-patient-search name="patient_id" class="selectx" required>
                             <option value="">-- Select Patient --</option>
                             @foreach($patients as $patient)
                                 <option value="{{ $patient->id }}" {{ (int)$visit->patient_id === (int)$patient->id ? 'selected' : '' }}>
@@ -636,18 +641,20 @@
 
                         <div class="proc-shell">
                             <div class="proc-grid">
-                                <div>
-                                    <label class="form-labelx">Service <span class="text-danger">*</span></label>
+                                <div class="proc-service"><label class="form-labelx">Service <span class="text-danger">*</span></label>
                                     <select id="serviceSelect" class="selectx">
                                         <option value="">-- Select Service --</option>
                                         @foreach($services as $service)
-                                            <option value="{{ $service->id }}">{{ $service->name }}</option>
+                                            <option value="{{ $service->id }}" data-price="{{ $service->base_price }}">{{ $service->name }}</option>
                                         @endforeach
                                     </select>
                                 </div>
 
-                                <div>
-                                    <label class="form-labelx">Tooth #</label>
+                                <div class="proc-charge"><label class="form-labelx" for="procedurePrice">Actual charge (₱)</label>
+                                    <input type="number" id="procedurePrice" class="inputx" min="0" max="99999999.99" step="0.01" value="0.00">
+
+                                </div>
+                                <div class="proc-tooth"><label class="form-labelx">Tooth #</label>
                                     <input type="text" id="toothInput" class="inputx" placeholder="11 (or select above)" autocomplete="off">
                                 </div>
 
@@ -661,24 +668,28 @@
                                     <input type="text" id="shadeInput" class="inputx" placeholder="A1">
                                 </div>
 
-                                <div>
-                                    <label class="form-labelx">Notes</label>
+                                <div class="proc-notes"><label class="form-labelx">Notes</label>
                                     <input type="text" id="noteInput" class="inputx" placeholder="Optional">
                                 </div>
 
-                                <div class="d-grid">
+                                <div class="d-grid proc-add">
                                     <button type="button" id="addProcedureBtn" class="btn-primaryx">
                                         <i class="fa fa-plus"></i> Add
                                     </button>
                                 </div>
                             </div>
 
-                            <div class="helptext mt-2">
+                            <div class="helptext proc-help">The charge defaults to the service price and applies to each added row. Adjust it for this visit and explain in Notes.<br>
                                 If you selected multiple teeth, clicking <strong>Add</strong> will create one row per tooth.
                             </div>
                         </div>
 
                         <div class="table-wrap">
+                            @if($visit->installmentPlan()->exists())
+                                <p class="helptext">Treatment charges are locked on this visit because it has an installment agreement. Review the plan to change its agreed cost.</p>
+                            @elseif($visit->price !== null)
+                                <p class="helptext">This visit has a saved total override. Changing a treatment charge will recalculate the total from its treatment charges.</p>
+                            @endif
                             <table class="proc-table">
                                 <thead>
                                     <tr>
@@ -726,10 +737,18 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 /* ========= Procedures ========= */
+document.getElementById('serviceSelect').addEventListener('change', event => {
+    document.getElementById('procedurePrice').value = event.target.selectedOptions[0]?.dataset.price || '0.00';
+});
 document.getElementById('addProcedureBtn').addEventListener('click', () => {
     const serviceSelect = document.getElementById('serviceSelect');
     const serviceId = serviceSelect.value;
     const serviceName = serviceSelect.options[serviceSelect.selectedIndex]?.text?.trim();
+    const priceInput = document.getElementById('procedurePrice');
+    if (priceInput.value === '' || !priceInput.checkValidity()) {
+        priceInput.reportValidity();
+        return;
+    }
 
     if (!serviceId) {
         alert('Select a service');
@@ -746,6 +765,7 @@ document.getElementById('addProcedureBtn').addEventListener('click', () => {
         procedures.push({
             service_id: serviceId,
             service_name: serviceName || 'Service',
+            price: priceInput.value,
             tooth_number: tn,
             surface: surfaceInput.value.trim(),
             shade: shadeInput.value.trim(),
@@ -773,7 +793,11 @@ function renderProcedures() {
     procedures.forEach((p, i) => {
         table.innerHTML += `
             <tr>
-                <td><span class="cell-chip"><i class="fa fa-stethoscope"></i> ${escapeHtml(p.service_name || '')}</span></td>
+                <td><span class="cell-chip"><i class="fa fa-stethoscope"></i> ${escapeHtml(p.service_name || '')}</span>
+                    <div class="procedure-charge"><label class="form-labelx" for="charge-${i}">Actual charge (₱)</label>
+                    <input type="number" id="charge-${i}" name="procedures[${i}][price]" class="inputx" min="0" max="99999999.99" step="0.01" value="${escapeAttr(p.price ?? '')}" oninput="procedures[${i}].price = this.value" {{ $visit->installmentPlan()->exists() ? 'readonly' : '' }}>
+                    </div>
+                </td>
                 <td>${p.tooth_number ? `<span class="cell-chip">${escapeHtml(p.tooth_number)}</span>` : `<span class="muted-dash">—</span>`}</td>
                 <td>${p.surface ? `<span class="cell-chip">${escapeHtml(p.surface)}</span>` : `<span class="muted-dash">—</span>`}</td>
                 <td>${p.shade ? `<span class="cell-chip">${escapeHtml(p.shade)}</span>` : `<span class="muted-dash">—</span>`}</td>

@@ -70,7 +70,7 @@
 
                         <div class="d-flex flex-wrap gap-2 mt-3">
                             <button type="button" class="btn btn-outline-primary btn-sm btn-edit-approve">
-                                <i class="fa-solid fa-pen-to-square me-1"></i> Edit & Approve
+                                <i class="fa-solid fa-pen-to-square me-1"></i> Review &amp; Approve
                             </button>
 
                             <form method="POST" action="{{ route('staff.approvals.approve', $r) }}" data-ajax="1">
@@ -150,11 +150,13 @@
                     <option value="">— Select time —</option>
                 </select>
                 <div class="small text-muted mt-1" id="eaTimeHelp"></div>
+                    <label class="form-label mt-2" for="eaDuration">Duration override (minutes)</label>
+                    <input class="form-control" type="number" id="eaDuration" min="45" max="480" step="1" placeholder="Keep current duration">
             </div>
             <div class="mb-3" id="eaPatientMatchWrap" hidden>
-                <label class="form-label" for="eaPatientMatch">Clinic patient record</label>
-                <select class="form-select" id="eaPatientMatch" name="patient_id"></select>
-                <div class="small text-muted mt-1">Confirm the patient before linking this booking. Shared contact details do not prove identity.</div>
+                <label class="form-label fw-bold" for="eaPatientMatch">Who is this booking for?</label>
+                <select class="form-select" id="eaPatientMatch" name="patient_id" aria-describedby="eaPatientMatchHelp"></select>
+                <div id="eaPatientMatchHelp" class="small text-muted mt-1">Check the name and date of birth before choosing. If none of the records match, choose “Create a new patient record.”</div>
             </div>
 
             {{-- ✅ NEW: staff note / reason --}}
@@ -284,7 +286,7 @@
             return;
         }
 
-        const url = `${slotsBase}/${encodeURIComponent(serviceId)}/slots?date=${encodeURIComponent(date)}${doctorId ? `&doctor_id=${encodeURIComponent(doctorId)}` : ''}`;
+        const url = `${slotsBase}/${encodeURIComponent(serviceId)}/slots?date=${encodeURIComponent(date)}${doctorId ? `&doctor_id=${encodeURIComponent(doctorId)}` : ''}&appointment_id=${encodeURIComponent(eaAppointmentId.value)}`;
 
         try{
             eaTime.disabled = true;
@@ -375,7 +377,7 @@
 
                     <div class="d-flex flex-wrap gap-2 mt-3">
                         <button type="button" class="btn btn-outline-primary btn-sm btn-edit-approve">
-                            <i class="fa-solid fa-pen-to-square me-1"></i> Edit & Approve
+                            <i class="fa-solid fa-pen-to-square me-1"></i> Review &amp; Approve
                         </button>
 
                         <form method="POST" action="${esc(item.approve_url)}" data-ajax="1">
@@ -521,11 +523,14 @@
             const candidates = (await response.json()).items || [];
             if (candidates.length) {
                 matchWrap.hidden = false;
-                matchSelect.innerHTML = '<option value="">Confirm patient record</option>' + candidates.map(p =>
+                matchSelect.innerHTML = '<option value="">Choose a patient</option>' + candidates.map(p =>
                     `<option value="${esc(p.id)}">${esc(p.name)} · #${esc(p.id)} · DOB ${esc(p.birthdate || 'unknown')} · ${esc(p.contact || p.email || 'no contact')}</option>`
                 ).join('') + '<option value="new">Create a new patient record</option>';
             }
-        } catch (error) { setError(error.message); return; }
+        } catch (error) {
+            showNotice('<div class="alert alert-warning">We couldn’t load the patient list. Please tap “Review &amp; Approve” again.</div>');
+            return;
+        }
 
         setError('');
         clearTime();
@@ -540,6 +545,7 @@
         const approveUrl = card.getAttribute('data-approve-url') || '';
 
         eaApproveUrl.value = approveUrl;
+        document.getElementById('eaDuration').value = '';
         eaServiceId.value = serviceId;
         eaAppointmentId.value = apptId;
         if (eaIsWalkInRequest) eaIsWalkInRequest.value = isWalkInRequest ? '1' : '0';
@@ -602,6 +608,8 @@
         fd.append('doctor_id', eaDoctor?.value || '');
         fd.append('appointment_date', eaDate?.value || '');
         fd.append('appointment_time', eaTime?.disabled ? '' : (eaTime?.value || ''));
+        const duration = document.getElementById('eaDuration').value;
+        if (!eaTime?.disabled && duration) fd.append('duration_minutes', duration);
         fd.append('staff_note', eaNote?.value || '');
         fd.append('patient_id', document.getElementById('eaPatientMatch')?.value || '');
 
@@ -681,6 +689,15 @@
         } catch (error) { voidError.textContent = error.message; voidError.classList.remove('d-none'); }
         finally { restoreButton?.(); actionButton.disabled = false; }
     });
+
+    const requestToReview = @json(request()->integer('edit'));
+    const reviewButton = requestToReview > 0
+        ? grid.querySelector(`[data-appointment-id="${requestToReview}"] .btn-edit-approve`)
+        : null;
+    if (reviewButton) reviewButton.click();
+    else if (requestToReview > 0) {
+        showNotice('<div class="alert alert-info">This request is no longer on the pending list. Check Appointments for its latest status.</div>');
+    }
 
     poll();
     setInterval(poll, 5000);
