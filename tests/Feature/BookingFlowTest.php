@@ -137,6 +137,42 @@ class BookingFlowTest extends TestCase
         ]))->assertOk()->assertJsonFragment(['13:00']);
     }
 
+    public function test_manual_appointments_block_the_selected_dentist_in_public_booking(): void
+    {
+        $this->travelTo(Carbon::parse('2026-09-28 09:00:00', config('app.timezone')));
+        $date = now()->addDay()->toDateString();
+        $staff = User::factory()->create(['role' => 'staff', 'is_active' => true]);
+        $user = User::factory()->create(['role' => 'user', 'is_active' => true]);
+        $service = Service::create(['name' => 'Cleaning', 'base_price' => 1000, 'duration_minutes' => 45]);
+        $patient = $this->makePatient();
+        $dentist = Doctor::create(['name' => 'Dr. First', 'is_active' => true]);
+        $other = Doctor::create(['name' => 'Dr. Second', 'is_active' => true]);
+
+        $this->actingAs($staff)->get(route('staff.appointments.create'))->assertOk()
+            ->assertSee('name="doctor_id"', false);
+        $this->post(route('staff.appointments.store'), [
+            'patient_id' => $patient->id, 'service_id' => $service->id, 'doctor_id' => $dentist->id,
+            'appointment_date' => $date, 'appointment_time' => '13:00', 'status' => 'scheduled',
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $manual = Appointment::firstOrFail();
+        $this->assertEquals($dentist->id, $manual->doctor_id);
+
+        $slots = fn (Doctor $doctor) => $this->getJson(route('public.booking.slots', [
+            'service' => $service->id, 'date' => $date, 'doctor_id' => $doctor->id,
+        ]))->assertOk()->json('slots');
+
+        $this->actingAs($user);
+        $this->assertNotContains('13:00', $slots($dentist));
+        $this->assertContains('13:00', $slots($other));
+
+        $manual->update(['doctor_id' => null]);
+        $this->assertNotContains('13:00', $slots($dentist));
+        $this->assertContains('13:00', $slots($other));
+
+        $manual->update(['status' => 'canceled']);
+        $this->assertContains('13:00', $slots($dentist));
+    }
+
     public function test_sunday_is_closed_even_if_a_dentist_schedule_includes_it(): void
     {
         $this->travelTo(Carbon::parse('2026-09-28 09:00:00', config('app.timezone')));

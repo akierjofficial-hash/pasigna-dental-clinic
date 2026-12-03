@@ -159,7 +159,11 @@ class BookingApprovalService
             $bookedEnd = $bookedStart->copy()->addMinutes(max(1, (int) ($row->duration_minutes ?: 60)));
             return $start->lt($bookedEnd) && $candidateEnd->gt($bookedStart);
         });
-        if ($overlapping->count() >= self::CHAIRS || ($slot['doctor_id'] && $overlapping->contains(fn ($row) => (int) $row->doctor_id === $slot['doctor_id']))) {
+        $doctorId = $slot['doctor_id'];
+        $uniqueName = BookingSchedule::uniqueDentistName($doctorId);
+        if ($overlapping->count() >= self::CHAIRS || ($doctorId && $overlapping->contains(
+            fn ($row) => BookingSchedule::isForDentist($row, $doctorId, $uniqueName)
+        ))) {
             $this->fail('appointment_time', 'That time slot is no longer available. Choose another time.');
         }
     }

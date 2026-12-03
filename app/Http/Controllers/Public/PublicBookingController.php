@@ -786,6 +786,9 @@ class PublicBookingController extends Controller
         if (Schema::hasColumn('appointments', 'doctor_id')) {
             $bookedQuery->addSelect('doctor_id');
         }
+        if (Schema::hasColumn('appointments', 'dentist_name')) {
+            $bookedQuery->addSelect('dentist_name');
+        }
 
         if (Schema::hasColumn('appointments', 'duration_minutes')) {
             $bookedQuery->addSelect('duration_minutes');
@@ -798,7 +801,8 @@ class PublicBookingController extends Controller
             });
         }
 
-        $blocked = $bookedQuery->get()->map(function ($row) use ($date, $tz) {
+        $uniqueName = BookingSchedule::uniqueDentistName($doctorId);
+        $blocked = $bookedQuery->get()->map(function ($row) use ($date, $tz, $doctorId, $uniqueName) {
             $start = $this->parseTimeOnDate($date, $row->appointment_time, $tz);
             if (!$start) return null;
 
@@ -812,7 +816,7 @@ class PublicBookingController extends Controller
             return [
                 'start' => $start,
                 'end' => $end,
-                'doctor_id' => (Schema::hasColumn('appointments', 'doctor_id') ? ($row->doctor_id ?? null) : null),
+                'same_dentist' => $doctorId !== null && BookingSchedule::isForDentist($row, $doctorId, $uniqueName),
             ];
         })->filter()->values();
 
@@ -845,7 +849,7 @@ class PublicBookingController extends Controller
 
                 $overlapAll++;
 
-                if ($doctorId && !empty($b['doctor_id']) && (int)$b['doctor_id'] === (int)$doctorId) {
+                if ($b['same_dentist']) {
                     $overlapDoctor++;
                 }
             }

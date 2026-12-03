@@ -217,13 +217,13 @@
 <div class="col-12 col-md-6">
     <label class="form-labelx">Assigned Dentist <span class="text-danger">*</span></label>
 
-    <select name="dentist_name" class="selectx" required>
+    <select name="doctor_id" class="selectx" required>
         <option value="">-- Choose Dentist --</option>
 
         @forelse($doctors as $doc)
             <option
-                value="{{ $doc->name }}"
-                @selected(old('dentist_name') == $doc->name)
+                value="{{ $doc->id }}"
+                @selected((string) old('doctor_id') === (string) $doc->id)
             >
                 {{ $doc->name }}{{ $doc->specialty ? ' — '.$doc->specialty : '' }}
             </option>
